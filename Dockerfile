@@ -4,6 +4,9 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 RUN mkdir src && echo 'fn main(){}' > src/main.rs
 RUN cargo build --release --locked
+# Also prebuild the dev-dependencies (archunit, syn, cargo_metadata) here, so the
+# builder stage that inherits this layer only compiles the test binary.
+RUN cargo test --release --locked --no-run
 RUN rm -f target/release/deps/server* target/release/server
 
 # Stage 2: build real source on top of the cached dep layer
@@ -14,7 +17,12 @@ COPY src ./src
 RUN find src -name '*.rs' -exec touch {} +
 COPY migrations ./migrations
 COPY static ./static
+COPY tests ./tests
+COPY config.json ./config.json
 RUN cargo build --release --locked
+# Architecture guards (layering, 12-factor, observability; tests/architecture.rs):
+# a violation fails the image build.
+RUN cargo test --release --locked --test architecture
 
 # Stage 3: minimal runtime image
 FROM debian:bookworm-slim

@@ -108,6 +108,7 @@ Knex's `wrapIdentifier` converted camelCase identifiers to snake_case in the ori
 Two-stage build (no native deps beyond `ca-certificates`):
 1. **`deps`** (`rust:1-bookworm`) — stub `src/main.rs` (`fn main(){}`) compiled to cache all dependencies as a Docker layer. Binary name to remove is `server` (the `[[bin]] name` from Cargo.toml).
 2. **`builder`** — real source + `static/` + `migrations/` compiled on top of the cached dep layer.
+   The deps stage also runs `cargo test --release --no-run` (dev-dependencies such as archunit are cached); the builder copies `tests/` + `config.json` and runs `cargo test --release --locked --test architecture` after the real build, so an architecture violation fails the image.
 3. **`runtime`** (`debian:bookworm-slim`) — binary, migrations, `config.json` only. Runs as unprivileged `appuser`. Container runs `read_only: true`; requires `tmpfs: [/tmp, /run]`.
 
 Cold build: ~25–35 min. Subsequent builds with dep-cache layer hit: ~2 min.
@@ -116,9 +117,62 @@ Cold build: ~25–35 min. Subsequent builds with dep-cache layer hit: ~2 min.
 
 ## Adding new endpoints
 
-1. Add the handler to the relevant `routes/` file.
+1. Put the SQL in `src/models/<entity>.rs` (one `pub async fn` per operation, each a `db.<entity>.<op>` span) and call it from a handler in the relevant `routes/` file. The architecture guards reject SQL in route files outside `LEGACY_SQL_ROUTES`.
 2. Register the route in that file's `configure()`, placing static paths before wildcard `{id}` paths.
 3. If a new migration is needed, add `000N_description.sql` to `migrations/`; never edit `0001_baseline.sql` after deployment.
+
+---
+
+## Running tests
+
+```
+cargo test
+cargo test --test architecture   # architecture guards only
+cargo clippy --all-targets --all-features -- -D warnings
+```
+
+## Architecture guards
+
+**Archetype: data service.** It owns a Postgres database (schema in
+`migrations/`, applied at startup with `sqlx::migrate!`) and presents REST
+operations on its entities (payment event, user payment state). A leaf backing service: no sessions,
+no user identity (API-key auth only), no GraphQL, no outbound calls.
+Controllers and MCP servers enforce different rules; see the `hs-rust-archunit`
+skill.
+
+`tests/architecture.rs` uses ArchUnitRust (`archunit` dev-dependency). The
+Dockerfile runs it, so a violation fails the image build. It enforces:
+
+- **Layers:** `routes/**` (actix-web REST) depend on no other layer, only on
+  the root's `AppState { PgPool }` (`crate::AppState`). `config.rs` is a leaf only
+  `main.rs` uses. `main.rs` is the composition root (pool, Knex transfer,
+  `migrate!`, `AppState`, root page, server) and sits outside every layer. No
+  cycles. A future `models/**` is the layer routes call into, never the reverse.
+- **Crate confinement:** sqlx only in `main.rs`, `models/**` and the
+  legacy route files below. actix-web only in `routes/**` and `main.rs`. tokio
+  only in `main.rs`. hs_utils only in `main.rs`/`config.rs`. Banned: axum,
+  async-graphql, rmcp, session/identity (Kratos/Hydra, session stores, JWT),
+  reqwest/outbound HTTP, other DB/cache crates.
+- **Exception (HIK-757 follow-up):** there is no `models/**` layer yet; each
+  entity's route file (`routes/{payment_event,user_payment_state}.rs`) still holds its own SQL. Those files are listed
+  in `LEGACY_SQL_ROUTES`; a new route file must not join the list. New SQL goes
+  in `src/models/<entity>.rs` (HTTP-agnostic, one `pub async fn` per entity
+  operation) and the handler calls it.
+- **12-factor:** env access only in `config.rs`/`main.rs`. No hard-coded URLs in
+  routes. No filesystem writes (reads only in `config.rs`; the root page is
+  `include_str!`). No shared
+  mutable statics. Only `main.rs` binds a port. Shutdown: `hs_utils::server::run` (actix's graceful SIGTERM drain), then `flush_otel` drops the OTel guard under a 5 s deadline. No `println!` outside
+  `main.rs`. No file-logging crates.
+- **Observability contract:** `hs_utils::otel::init` at startup; every request is
+  a server span (`.wrap(hs_utils::otel::actix_trace())`); every entity operation
+  is a `#[tracing::instrument(skip_all, name = "db.<entity>.<op>",
+  fields(db.system.name = "postgresql"))]` span (every handler in the legacy
+  SQL route files; every `pub async fn` in `models/**`); each spawned task carries a
+  span (`.instrument(..)` / `.in_current_span()`); `config.json` declares
+  `otel.serviceName`.
+
+If a change trips a guard, fix the design rather than the test. Loosen a rule only
+as a deliberate, reviewed decision.
 
 ---
 
