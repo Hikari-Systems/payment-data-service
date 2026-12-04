@@ -122,14 +122,14 @@ async fn update(
 pub fn configure(cfg: &mut web::ServiceConfig) {
     // CRITICAL: specific paths before the /{id} wildcard — actix-web matches in order.
     cfg.route(
-        "/api/userPaymentState/byUserIdAndSku/{userId}/{sku}",
+        "/userPaymentState/byUserIdAndSku/{userId}/{sku}",
         web::get().to(get_by_user_id_and_sku),
     )
     .route(
-        "/api/userPaymentState/byUserId/{userId}",
+        "/userPaymentState/byUserId/{userId}",
         web::get().to(get_by_user_id),
     )
-    .route("/api/userPaymentState/{id}", web::get().to(get_by_id))
-    .route("/api/userPaymentState", web::post().to(create))
-    .route("/api/userPaymentState/{id}", web::put().to(update));
+    .route("/userPaymentState/{id}", web::get().to(get_by_id))
+    .route("/userPaymentState", web::post().to(create))
+    .route("/userPaymentState/{id}", web::put().to(update));
 }

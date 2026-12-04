@@ -68,7 +68,7 @@ async fn update(
 }
 
 pub fn configure(cfg: &mut web::ServiceConfig) {
-    cfg.route("/api/paymentEvent/{id}", web::get().to(get_by_id))
-        .route("/api/paymentEvent", web::post().to(create))
-        .route("/api/paymentEvent/{id}", web::put().to(update));
+    cfg.route("/paymentEvent/{id}", web::get().to(get_by_id))
+        .route("/paymentEvent", web::post().to(create))
+        .route("/paymentEvent/{id}", web::put().to(update));
 }

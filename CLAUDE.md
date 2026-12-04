@@ -37,10 +37,14 @@ static/
 ## Critical implementation decisions
 
 ### Config loading (`config.rs`)
-**Do not use the `config` crate.** It normalises JSON keys to lowercase, which breaks `camelCase` fields. Config is loaded via `hs_utils::config` helpers:
-1. `config.json` in the working directory (baked defaults)
-2. `/sandbox/config.json` (deep-merged overlay, silently ignored if absent)
+**Do not use the `config` crate.** It normalises JSON keys to lowercase, which breaks `camelCase` fields. Config is loaded via `hs_utils::config::load_layered_value()`:
+1. `/app/config.json` if present, else `config.json` in the working directory (baked defaults)
+2. `${CONFIG_PATH:-/sandbox}/config.json` (deep-merged overlay; ignored if absent, a startup error if malformed)
 3. Env vars with `__` separator, exact camelCase path segments (e.g. `db__host`, `log__level`)
+4. `[SECRET]:/path` indirections resolved last, so an env override can carry one (e.g. `server__apiKey=[SECRET]:/run/secrets/…`)
+
+### API key (`server.apiKey`)
+Everything under `/api` sits in a `web::scope("/api")` wrapped in `hs_utils::middleware::ApiKey` (see `configure_app` in `main.rs`): a request whose `X-Api-Key` header doesn't equal `server.apiKey` gets 401. `/healthcheck` and `/` stay open (the Docker HEALTHCHECK sends no key). An empty key (the committed default) leaves `/api` open and logs a warning at startup, so the code can deploy before the fleet secret has the key. There are no third-party callers (no Stripe webhook route): the controller receives webhooks and calls this service, so it must send `X-Api-Key`.
 
 ### Shared utilities (`hs_utils` v0.2.2)
 All shared infrastructure comes from `hs-utils-rs` via `git+tag` reference — never a path dep. Modules used:
@@ -61,7 +65,7 @@ On first boot against a Knex-migrated database, `transfer_knex_state(&pool)` run
 Idempotent: safe on every boot; re-runs are no-ops.
 
 ### Route registration (`routes/mod.rs`)
-Routes are registered directly on `web::ServiceConfig`, **never inside `web::scope("")`** (empty scope swallows 404s).
+Route paths in `routes/*.rs` are relative to the `/api` scope in `main.rs` (e.g. `/paymentEvent/{id}` serves `/api/paymentEvent/{id}`). **Never use `web::scope("")`** (an empty scope swallows 404s).
 
 Route order is critical in `user_payment_state.rs` — specific paths must come before the wildcard `{id}`:
 1. `/byUserIdAndSku/{userId}/{sku}` — FIRST

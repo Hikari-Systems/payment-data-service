@@ -3,6 +3,7 @@ mod models;
 mod routes;
 
 use actix_web::web;
+use hs_utils::middleware::ApiKey;
 
 pub struct AppState {
     pub pool: sqlx::PgPool,
@@ -118,6 +119,20 @@ async fn healthcheck(
     }
 }
 
+/// Every route. `/healthcheck` and the root page stay open (the Docker HEALTHCHECK probe sends
+/// no key); everything under `/api` needs `X-Api-Key` to equal `server.apiKey`, or 401. An
+/// empty key lets `/api` through (with a warning), so the code can deploy before the secret.
+/// A non-empty scope, so it doesn't swallow 404s the way `web::scope("")` would.
+fn configure_app(cfg: &mut web::ServiceConfig, api_key: &str) {
+    cfg.route("/healthcheck", web::get().to(healthcheck))
+        .route("/", web::get().to(index))
+        .service(
+            web::scope("/api")
+                .wrap(ApiKey(api_key.to_string()))
+                .configure(routes::configure),
+        );
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cfg = config::load().expect("Failed to load config");
@@ -128,12 +143,17 @@ async fn main() -> anyhow::Result<()> {
     // whole of main: dropping it flushes the span and metric exporters.
     let otel = hs_utils::otel::init(&cfg.log.level, &cfg.otel)?;
 
+    if cfg.server.api_key.trim().is_empty() {
+        tracing::warn!("server.apiKey is empty: /api is unauthenticated");
+    }
+
     let pool = hs_utils::db::build_pool(&cfg.db).await?;
     transfer_knex_state(&pool).await?;
     sqlx::migrate!("./migrations").run(&pool).await?;
 
     let state = web::Data::new(AppState { pool });
     let port = cfg.server.port;
+    let api_key = cfg.server.api_key.clone();
 
     let served = hs_utils::server::run(port, move || {
         actix_web::App::new()
@@ -141,9 +161,7 @@ async fn main() -> anyhow::Result<()> {
             // A span per request, named by route template, continuing the
             // caller's trace; also request duration and in-flight metrics.
             .wrap(hs_utils::otel::actix_trace())
-            .route("/healthcheck", web::get().to(healthcheck))
-            .route("/", web::get().to(index))
-            .configure(routes::configure)
+            .configure(|c| configure_app(c, &api_key))
     })
     .await;
 
@@ -176,5 +194,84 @@ async fn flush_otel(otel: hs_utils::otel::OtelGuard) {
             shutdown.otel_flush_timed_out = false,
             "shutdown complete"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use actix_web::{http::StatusCode, test, App};
+
+    const KEY: &str = "test-key";
+
+    /// A pool that never connects: every request below is answered (401, or 400/404 from the
+    /// extractors) before a handler reaches the database.
+    fn state() -> web::Data<AppState> {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy_with(sqlx::postgres::PgConnectOptions::new());
+        web::Data::new(AppState { pool })
+    }
+
+    async fn status(api_key: &str, req: test::TestRequest) -> StatusCode {
+        let app = test::init_service(
+            App::new()
+                .app_data(state())
+                .configure(|c| configure_app(c, api_key)),
+        )
+        .await;
+        test::call_service(&app, req.to_request()).await.status()
+    }
+
+    /// A request the handlers reject without touching the DB (Path<Uuid> fails → 404), so
+    /// anything but 401 means the key check let it through.
+    fn api_get() -> test::TestRequest {
+        test::TestRequest::get().uri("/api/paymentEvent/not-a-uuid")
+    }
+
+    #[actix_web::test]
+    async fn api_without_a_key_is_401() {
+        assert_eq!(status(KEY, api_get()).await, StatusCode::UNAUTHORIZED);
+    }
+
+    #[actix_web::test]
+    async fn api_with_the_wrong_key_is_401() {
+        let req = api_get().insert_header(("X-Api-Key", "wrong"));
+        assert_eq!(status(KEY, req).await, StatusCode::UNAUTHORIZED);
+        let req = test::TestRequest::post()
+            .uri("/api/userPaymentState")
+            .insert_header(("X-Api-Key", "wrong"))
+            .set_json(serde_json::json!({}));
+        assert_eq!(status(KEY, req).await, StatusCode::UNAUTHORIZED);
+    }
+
+    #[actix_web::test]
+    async fn api_with_the_right_key_reaches_the_routes() {
+        let req = api_get().insert_header(("X-Api-Key", KEY));
+        assert_eq!(status(KEY, req).await, StatusCode::NOT_FOUND);
+        // An invalid body is a 400 from the handler's extractor, so the route is reached.
+        let req = test::TestRequest::post()
+            .uri("/api/userPaymentState")
+            .insert_header(("X-Api-Key", KEY))
+            .set_json(serde_json::json!({}));
+        assert_eq!(status(KEY, req).await, StatusCode::BAD_REQUEST);
+        // PUT on a path GET also uses still routes to the PUT handler (400: eventData isn't JSON).
+        let req = test::TestRequest::put()
+            .uri("/api/paymentEvent/00000000-0000-0000-0000-000000000001")
+            .insert_header(("X-Api-Key", KEY))
+            .set_json(serde_json::json!({"providerEventId": "evt", "eventData": "{not json"}));
+        assert_eq!(status(KEY, req).await, StatusCode::BAD_REQUEST);
+    }
+
+    #[actix_web::test]
+    async fn an_empty_key_leaves_api_open() {
+        assert_eq!(status("", api_get()).await, StatusCode::NOT_FOUND);
+    }
+
+    #[actix_web::test]
+    async fn healthcheck_and_root_page_need_no_key() {
+        let req = test::TestRequest::get().uri("/healthcheck");
+        assert_eq!(status(KEY, req).await, StatusCode::OK);
+        let req = test::TestRequest::get().uri("/");
+        assert_eq!(status(KEY, req).await, StatusCode::OK);
     }
 }
