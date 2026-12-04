@@ -1,4 +1,5 @@
 mod config;
+mod models;
 mod routes;
 
 use actix_web::web;

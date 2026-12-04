@@ -18,10 +18,13 @@ This is a Rust/actix-web rewrite of the original TypeScript/Express/Knex service
 src/
   main.rs                         — startup: config load, pool build, Knex→sqlx state transfer, migrations, server bind
   config.rs                       — AppConfig loader: config.json → /sandbox/config.json overlay → env vars
-  routes/
+  routes/                         — actix handlers: parse the request, call a model fn, shape the response (no SQL)
     mod.rs                        — registers all route groups
-    payment_event.rs              — payment event CRUD; eventData as JSONB
-    user_payment_state.rs         — user payment state CRUD; byUserId/byUserIdAndSku; NaiveDateTime timestamps
+    payment_event.rs              — payment event CRUD; eventData arrives as a JSON string
+    user_payment_state.rs         — user payment state CRUD; byUserId/byUserIdAndSku; ISO-8601 timestamp parsing
+  models/                         — entities and all their SQL (sqlx, HTTP-agnostic); one `db.<entity>.<op>` span per fn
+    payment_event.rs              — PaymentEvent row + PAYMENT_EVENT_COLUMNS; eventData as JSONB
+    user_payment_state.rs         — UserPaymentState row + USER_PAYMENT_STATE_COLUMNS; UserPaymentStateInput
 migrations/
   0001_baseline.sql               — both tables consolidated, IF NOT EXISTS throughout
 config.json                       — default config baked into the image
@@ -117,7 +120,7 @@ Cold build: ~25–35 min. Subsequent builds with dep-cache layer hit: ~2 min.
 
 ## Adding new endpoints
 
-1. Put the SQL in `src/models/<entity>.rs` (one `pub async fn` per operation, each a `db.<entity>.<op>` span) and call it from a handler in the relevant `routes/` file. The architecture guards reject SQL in route files outside `LEGACY_SQL_ROUTES`.
+1. Put the SQL in `src/models/<entity>.rs` (one `pub async fn` per operation, each a `db.<entity>.<op>` span, taking `&PgPool`, or a `&mut sqlx::Transaction` if a route ever needs several statements in one transaction) and call it from a handler in the relevant `routes/` file. The architecture guards reject any SQL or sqlx in `routes/**`.
 2. Register the route in that file's `configure()`, placing static paths before wildcard `{id}` paths.
 3. If a new migration is needed, add `000N_description.sql` to `migrations/`; never edit `0001_baseline.sql` after deployment.
 
@@ -143,21 +146,18 @@ skill.
 `tests/architecture.rs` uses ArchUnitRust (`archunit` dev-dependency). The
 Dockerfile runs it, so a violation fails the image build. It enforces:
 
-- **Layers:** `routes/**` (actix-web REST) depend on no other layer, only on
-  the root's `AppState { PgPool }` (`crate::AppState`). `config.rs` is a leaf only
+- **Layers:** `routes/**` (actix-web REST) → `models/**` (entities + SQL),
+  never the reverse. Routes otherwise name only the root's `AppState { PgPool }`
+  (`crate::AppState`); models depend on no other layer. `config.rs` is a leaf only
   `main.rs` uses. `main.rs` is the composition root (pool, Knex transfer,
   `migrate!`, `AppState`, root page, server) and sits outside every layer. No
-  cycles. A future `models/**` is the layer routes call into, never the reverse.
-- **Crate confinement:** sqlx only in `main.rs`, `models/**` and the
-  legacy route files below. actix-web only in `routes/**` and `main.rs`. tokio
+  cycles.
+- **Crate confinement:** sqlx only in `main.rs` and `models/**`; routes hold no
+  SQL text and no sqlx. actix-web only in `routes/**` and `main.rs` (models are
+  HTTP-agnostic). tokio
   only in `main.rs`. hs_utils only in `main.rs`/`config.rs`. Banned: axum,
   async-graphql, rmcp, session/identity (Kratos/Hydra, session stores, JWT),
   reqwest/outbound HTTP, other DB/cache crates.
-- **Exception (HIK-757 follow-up):** there is no `models/**` layer yet; each
-  entity's route file (`routes/{payment_event,user_payment_state}.rs`) still holds its own SQL. Those files are listed
-  in `LEGACY_SQL_ROUTES`; a new route file must not join the list. New SQL goes
-  in `src/models/<entity>.rs` (HTTP-agnostic, one `pub async fn` per entity
-  operation) and the handler calls it.
 - **12-factor:** env access only in `config.rs`/`main.rs`. No hard-coded URLs in
   routes. No filesystem writes (reads only in `config.rs`; the root page is
   `include_str!`). No shared
@@ -166,8 +166,8 @@ Dockerfile runs it, so a violation fails the image build. It enforces:
 - **Observability contract:** `hs_utils::otel::init` at startup; every request is
   a server span (`.wrap(hs_utils::otel::actix_trace())`); every entity operation
   is a `#[tracing::instrument(skip_all, name = "db.<entity>.<op>",
-  fields(db.system.name = "postgresql"))]` span (every handler in the legacy
-  SQL route files; every `pub async fn` in `models/**`); each spawned task carries a
+  fields(db.system.name = "postgresql"))]` span (every `pub async fn` in
+  `models/**`); each spawned task carries a
   span (`.instrument(..)` / `.in_current_span()`); `config.json` declares
   `otel.serviceName`.
 
@@ -200,8 +200,7 @@ Traces and metrics come from hs-utils' `otel` module (this repo is on v0.37.2, f
 key exists. The full reference is hs-utils' `CLAUDE.md`.
 
 **What is wired here:** `otel::init` in `main.rs` (the guard is dropped under a 5 s deadline after actix stops on
-SIGTERM / SIGINT), `actix_trace()` on the `App`, a `db.<module>.<handler>` span on each route handler that
-queries (they are the query functions here), `db.slowqueryms: 250`, and `clippy.toml`. No path carries personal
+SIGTERM / SIGINT), `actix_trace()` on the `App`, a `db.<entity>.<op>` span on each model function in `models/**`, `db.slowqueryms: 250`, and `clippy.toml`. No path carries personal
 data (ids are UUIDs), so no path redactor is installed: add one before any route takes an email or similar in a
 segment. Customer, price and product ids travel in bodies only; keep them, and card or amount details, out of
 span names, fields and info-level log lines.
