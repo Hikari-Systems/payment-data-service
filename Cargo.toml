@@ -8,6 +8,9 @@ name = "server"
 path = "src/main.rs"
 
 [dependencies]
+# actix-web defaults minus `cookies` (cookie < 0.18.3, GHSA-8wcq-xq25-7fhm) and minus `http2`
+# (h2 0.3, RUSTSEC-2026-0258, no 0.3.x fix). hs_utils::server::run binds plain HTTP/1
+# (HttpServer::bind), so http2 was never served; it would need bind_auto_h2c or a TLS bind.
 actix-web = { version = "4", default-features = false, features = ["macros", "compress-brotli", "compress-gzip", "compress-zstd", "unicode", "compat"] }
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
