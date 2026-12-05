@@ -44,9 +44,9 @@ pub struct UserPaymentStateInput<'a> {
 #[tracing::instrument(skip_all, name = "db.user_payment_state.get_by_id", fields(db.system.name = "postgresql"))]
 pub async fn get_by_id(pool: &PgPool, id: Uuid) -> sqlx::Result<Option<UserPaymentState>> {
     // Not SELECT *: USER_PAYMENT_STATE_COLUMNS must stay in sync with user_payment_state's full column list (cached-plan breakage mid-deploy).
-    sqlx::query_as::<_, UserPaymentState>(&format!(
+    sqlx::query_as::<_, UserPaymentState>(sqlx::AssertSqlSafe(format!(
         "SELECT {USER_PAYMENT_STATE_COLUMNS} FROM user_payment_state WHERE id = $1"
-    ))
+    )))
     .bind(id)
     .fetch_optional(pool)
     .await
@@ -56,9 +56,9 @@ pub async fn get_by_id(pool: &PgPool, id: Uuid) -> sqlx::Result<Option<UserPayme
 #[tracing::instrument(skip_all, name = "db.user_payment_state.get_by_user_id", fields(db.system.name = "postgresql"))]
 pub async fn get_by_user_id(pool: &PgPool, user_id: Uuid) -> sqlx::Result<Vec<UserPaymentState>> {
     // Not SELECT *: USER_PAYMENT_STATE_COLUMNS must stay in sync with user_payment_state's full column list (cached-plan breakage mid-deploy).
-    sqlx::query_as::<_, UserPaymentState>(&format!(
+    sqlx::query_as::<_, UserPaymentState>(sqlx::AssertSqlSafe(format!(
         "SELECT {USER_PAYMENT_STATE_COLUMNS} FROM user_payment_state WHERE user_id = $1 ORDER BY created_at DESC"
-    ))
+    )))
     .bind(user_id)
     .fetch_all(pool)
     .await
@@ -72,9 +72,9 @@ pub async fn get_by_user_id_and_sku(
     sku: &str,
 ) -> sqlx::Result<Vec<UserPaymentState>> {
     // Not SELECT *: USER_PAYMENT_STATE_COLUMNS must stay in sync with user_payment_state's full column list (cached-plan breakage mid-deploy).
-    sqlx::query_as::<_, UserPaymentState>(&format!(
+    sqlx::query_as::<_, UserPaymentState>(sqlx::AssertSqlSafe(format!(
         "SELECT {USER_PAYMENT_STATE_COLUMNS} FROM user_payment_state WHERE user_id = $1 AND sku = $2 ORDER BY created_at DESC"
-    ))
+    )))
     .bind(user_id)
     .bind(sku)
     .fetch_all(pool)
@@ -88,12 +88,12 @@ pub async fn create(
     input: &UserPaymentStateInput<'_>,
 ) -> sqlx::Result<UserPaymentState> {
     // Not RETURNING *: USER_PAYMENT_STATE_COLUMNS must stay in sync with user_payment_state's full column list (cached-plan breakage mid-deploy).
-    sqlx::query_as::<_, UserPaymentState>(&format!(
+    sqlx::query_as::<_, UserPaymentState>(sqlx::AssertSqlSafe(format!(
         "INSERT INTO user_payment_state
          (id, user_id, sku, provider_product_id, provider_price_id,
           customer_id, plan, paid_at, expires_at, refunded_at, created_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW()) RETURNING {USER_PAYMENT_STATE_COLUMNS}"
-    ))
+    )))
     .bind(Uuid::new_v4())
     .bind(input.user_id)
     .bind(input.sku)
@@ -117,14 +117,14 @@ pub async fn update(
     input: &UserPaymentStateInput<'_>,
 ) -> sqlx::Result<UserPaymentState> {
     // Not RETURNING *: USER_PAYMENT_STATE_COLUMNS must stay in sync with user_payment_state's full column list (cached-plan breakage mid-deploy).
-    sqlx::query_as::<_, UserPaymentState>(&format!(
+    sqlx::query_as::<_, UserPaymentState>(sqlx::AssertSqlSafe(format!(
         "UPDATE user_payment_state
          SET user_id = $1, sku = $2, provider_product_id = $3,
              provider_price_id = $4, customer_id = $5, plan = $6,
              paid_at = $7, expires_at = $8, refunded_at = $9,
              updated_at = NOW()
          WHERE id = $10 RETURNING {USER_PAYMENT_STATE_COLUMNS}"
-    ))
+    )))
     .bind(input.user_id)
     .bind(input.sku)
     .bind(input.provider_product_id)
